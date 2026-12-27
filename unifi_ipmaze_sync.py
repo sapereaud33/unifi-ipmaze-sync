@@ -28,6 +28,7 @@ __version__ = "0.1.0"
 
 DEFAULTS = {
     "site_name": "Home",                 # IPMaze site that gets the UniFi networks (created if missing)
+    "site": {},                          # latitude, longitude, download_mbps, upload_mbps, public_subnet set by hand
     "external_source": "unifi-sync",     # marks the rows this tool owns
     "dhcp_client_days": 7,               # clients seen within this many days become hosts; 0 = none
     "include_reservations": True,        # hosts for UniFi fixed-IP clients
@@ -164,6 +165,27 @@ class UniFi:
         self._save()        # keep the newest CSRF token / cookie
         return d.get("data", d)
 
+    def location(self):
+        """(latitude, longitude) as set on the console's map, or None. UniFi OS holds it in its own settings;
+        older Network applications keep it on the site record."""
+        def from_console():
+            loc = self._req("GET", "/api/system").get("location") or {}
+            return loc.get("lat"), loc.get("long")
+
+        def from_site():
+            sites = self._req("GET", f"{self.prefix}/api/self/sites").get("data") or []
+            site = next((x for x in sites if x.get("name") == self.site), {})
+            return site.get("location_lat"), site.get("location_lng")
+
+        for read in ([from_console, from_site] if self.prefix else [from_site]):
+            try:
+                lat, lon = map(float, read())
+            except (ApiError, AttributeError, TypeError, ValueError):
+                continue   # not reported by this version
+            if (lat, lon) != (0, 0) and -90 <= lat <= 90 and -180 <= lon <= 180:
+                return round(lat, 6), round(lon, 6)
+        return None
+
 
 # ---------------------------------------------------------------- IPMaze
 class IPMaze:
@@ -189,6 +211,30 @@ class IPMaze:
     def write(self, method, path, body=None):
         """POST/PUT/DELETE, skipped in --dry-run (returns None)."""
         return None if self.dry else self.call(method, path, body)
+
+
+SITE_FIELDS = ("latitude", "longitude", "download_mbps", "upload_mbps", "public_subnet")
+
+
+def site_details(u, nets_raw):
+    """What UniFi knows about the site. Anything it doesn't report is left out."""
+    found = {}
+    where = u.location()
+    if where:
+        found.update(latitude=where[0], longitude=where[1])
+    wan = next((n for n in nets_raw if n.get("purpose") == "wan" and n.get("wan_networkgroup", "WAN") == "WAN"), {})
+    line = wan.get("wan_provider_capabilities") or {}   # the ISP speeds entered in UniFi, in kbit/s
+    for field, key in (("download_mbps", "download_kilobits_per_second"), ("upload_mbps", "upload_kilobits_per_second")):
+        if line.get(key):
+            found[field] = line[key] / 1000
+    if wan.get("wan_type") == "static" and wan.get("wan_ip") and wan.get("wan_netmask"):
+        try:
+            net = ipaddress.ip_network(f"{wan['wan_ip']}/{wan['wan_netmask']}", strict=False)
+        except ValueError:
+            net = None
+        if net and net.is_global:   # a private WAN address means another router is in front: not public
+            found["public_subnet"] = str(net)
+    return found
 
 
 # ---------------------------------------------------------------- collect: what IPMaze should hold
@@ -357,7 +403,7 @@ def collect(u, cfg, foreign):
             uplink=(mac(up.get("uplink_mac")), up.get("uplink_remote_port"), 0 if kind == "ap" else up.get("port_idx")),
             wan_port=up.get("port_idx") if kind == "router" else None)
 
-    site = dict(public_ip=wan.get("wan_ip"), isp=wan.get("isp_name"))
+    site = dict(public_ip=wan.get("wan_ip"), isp=wan.get("isp_name"), details=site_details(u, nets_raw))
     return networks, hosts, appliances, port_clients, site
 
 
@@ -420,12 +466,34 @@ class Sync:
         if not cur:
             self.log("site +", name)
             cur = self.ipm.write("POST", "/api/sites", {"name": name, "cloud": False, "description": "UniFi site (unifi-ipmaze-sync)"})
-            if not cur:
-                return None
+            cur = cur or {}   # a dry run: nothing was created
+        self.site_properties(name, cur, s["details"])
+        if not cur.get("id"):
+            return None
         if s["public_ip"] and cur.get("current_public_ip") != s["public_ip"]:
             self.log("site public ip", name, s["public_ip"])
             self.ipm.write("PUT", f"/api/sites/{cur['id']}/public-ip", {"public_ip": s["public_ip"]})
         return cur["id"]
+
+    def site_properties(self, name, cur, found):
+        """Values from the config are applied; values from UniFi only fill what is empty, so that a
+        correction made in IPMaze stays."""
+        own = {k: v for k, v in self.cfg["site"].items() if k in SITE_FIELDS and v is not None}
+        unknown = sorted(set(self.cfg["site"]) - set(SITE_FIELDS))
+        if unknown:
+            print(f"note: unknown \"site\" settings ignored: {', '.join(unknown)}")
+        if cur.get("latitude") is None and "latitude" not in found and "latitude" not in own:
+            print("note: UniFi did not report the console's location; set \"site\" latitude/longitude in the config")
+        changes = {k: v for k, v in own.items() if cur.get(k) != v}
+        empty = {k for k in SITE_FIELDS if cur.get(k) in (None, "") and k not in own}
+        # a position is a pair: never pair one of UniFi's coordinates with one of somebody else's
+        if not {"latitude", "longitude"} <= empty:
+            empty -= {"latitude", "longitude"}
+        changes.update((k, v) for k, v in found.items() if k in empty)
+        if changes:
+            self.log("site ~", name, ", ".join(f"{k}={v}" for k, v in sorted(changes.items())))
+            if cur.get("id"):
+                self.ipm.write("PUT", f"/api/sites/{cur['id']}", changes)
 
     def labels(self, hosts):
         have = {l["name"]: l["id"] for l in self.ipm.get("/api/labels")}

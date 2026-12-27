@@ -10,6 +10,7 @@ It is a single Python file using only the standard library (Python 3.9+). It onl
 | UniFi | IPMaze |
 |---|---|
 | Every enabled LAN / VLAN network with a subnet | A network: subnet, gateway, VLAN id, DHCP pool and DHCP DNS servers, on one site (default `Home`) |
+| Console location, ISP speeds, static WAN subnet | The site's [details](#site-details) |
 | WAN address and ISP name | The site's public IP, plus an Internet line on the gateway's WAN port |
 | Fixed-IP clients (DHCP reservations) | Hosts with label `unifi-reservation` (`not-seen-1y` if UniFi hasn't seen them for a year) |
 | Wired and WiFi clients seen in the last `dhcp_client_days` | Hosts with labels `dhcp-client` + `wired` / `wifi` (and `private-mac` for randomized MACs), holding their current address, or the last one UniFi saw |
@@ -92,6 +93,7 @@ Every key is optional. See `config.example.json` for examples.
 | Key | Default | |
 |---|---|---|
 | `site_name` | `"Home"` | IPMaze site for the networks and appliances. Created if missing; an existing site with that name is used. |
+| `site` | `{}` | [Site details](#site-details) to set yourself: `latitude`, `longitude`, `download_mbps`, `upload_mbps`, `public_subnet`. |
 | `external_source` | `"unifi-sync"` | Marks the rows this tool owns. Use a different value per UniFi site if you sync several into one workspace. |
 | `dhcp_client_days` | `7` | Clients seen within this many days become hosts. `0` = no DHCP clients, only reservations. |
 | `include_reservations` | `true` | |
@@ -112,6 +114,20 @@ Every key is optional. See `config.example.json` for examples.
 - **No Wi-Fi networks (SSIDs).** IPMaze stores a Wi-Fi together with its password, and this tool doesn't copy passwords anywhere. WiFi clients are still synced, with the `wifi` label.
 - **Ports change through the API.** Ports are created and deleted one by one, so a hand-edited panel layout on a synced appliance is overwritten.
 - **Interfaces are replaced, not edited.** When a host's interfaces change, they are deleted and created again, so anything attached to an interface by hand (a Wi-Fi, a hand-drawn cable) goes with it.
+
+## Site details
+
+| IPMaze site field | From UniFi |
+|---|---|
+| Latitude, longitude | The position set in the console under Settings > Management > Location / Time Zone. Left empty if UniFi does not report it; the WAN address is never used to guess it. A console has one location, shared by all its sites |
+| Download, upload (Mbps) | The ISP speeds entered for the first WAN |
+| Public subnet | The first WAN's address and netmask, only if it is static and public |
+
+Values from UniFi only fill **empty** fields, so anything you correct in IPMaze stays, and a later change in UniFi is not copied over. To set an exact position or other value, use the `site` setting; it is applied on every run:
+
+```json
+"site": {"latitude": 51.5007, "longitude": -0.1246}
+```
 
 ## License
 

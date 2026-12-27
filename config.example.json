@@ -1,6 +1,7 @@
 {
   "_comment": "Every key is optional; these are examples, not the defaults (see README). Keys starting with _ are ignored.",
   "site_name": "Home",
+  "site": {},
   "external_source": "unifi-sync",
   "dhcp_client_days": 7,
   "include_reservations": true,
