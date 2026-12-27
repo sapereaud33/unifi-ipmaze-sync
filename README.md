@@ -3,7 +3,7 @@
 Mirror a UniFi network into [IPMaze](https://github.com/amaze-labs/IPMaze), the self-hosted IP address manager.
 Run it once to fill an empty IPMaze, then daily to keep it current.
 
-It is a single Python file using only the standard library (Python 3.9+). It only **reads** from UniFi.
+It is a single Python file using only the standard library (Python 3.9+). It only **reads** from UniFi. It needs IPMaze 3.15.0 or later.
 
 ## What it syncs
 
@@ -12,7 +12,7 @@ It is a single Python file using only the standard library (Python 3.9+). It onl
 | Every enabled LAN / VLAN network with a subnet | A network: subnet, gateway, VLAN id, DHCP pool and DHCP DNS servers, on one site (default `Home`) |
 | WAN address and ISP name | The site's public IP, plus an Internet line on the gateway's WAN port |
 | Fixed-IP clients (DHCP reservations) | Hosts with label `unifi-reservation` (`not-seen-1y` if UniFi hasn't seen them for a year) |
-| Wired and WiFi clients seen in the last `dhcp_client_days` | Hosts with labels `dhcp-client` + `wired` / `wifi` (and `private-mac` for randomized MACs), holding their current address, or the last one UniFi saw |
+| Wired and WiFi clients seen in the last `dhcp_client_days` | Hosts with labels `wired` / `wifi`, plus `dhcp-client` or `static` (and `private-mac` for randomized MACs) |
 | Gateways, switches, access points | Appliances with their ports: label, link speed, media (RJ45 / SFP / SFP+), PoE, and the uplink / WAN role |
 | Device uplinks | Port-to-port cables between the appliances |
 | Which client MAC sits on which switch port | A cable from that port to the host's interface |
@@ -20,8 +20,19 @@ It is a single Python file using only the standard library (Python 3.9+). It onl
 
 ### Notes on how things are stored
 
-- **Dynamic addresses are stored as static interfaces.** IPMaze's `dhcp` interfaces cannot hold an address, so a DHCP client's current lease is recorded as `static`. The `dhcp-client` label tells these apart from fixed addresses.
-- **Moving addresses.** When a dynamic address moves from one device to another, the device seen most recently gets it. The other device is kept, without an address.
+- **Interface mode.** Each interface gets IPMaze's Mode and Lease:
+
+  | Device | IPMaze | Address stored |
+  |---|---|---|
+  | UniFi fixed IP, on a network where the gateway is the DHCP server | DHCP, Reserved | yes |
+  | Client with an address inside the DHCP pool, or on a network using DHCP relay | DHCP, Dynamic | no |
+  | Client with an address outside the gateway's DHCP pool | Static (label `static`) | yes |
+  | `static_hosts` entry (even if it also has a UniFi fixed IP) | Static | yes |
+  | Anything on a network where UniFi neither serves nor relays DHCP | Static | yes |
+
+- **Dynamic leases have no address in IPMaze.** IPMaze doesn't store one for a dynamic lease. The address UniFi last saw is written in the host's description.
+- **A third-party DHCP server** that UniFi doesn't relay to (for example a Pi-hole on a network with UniFi's DHCP set to none) is invisible to the sync, so those clients are recorded as static.
+- **Moving static addresses.** When an address moves from one static device to another, the device seen most recently gets it. The other device is kept, without an address.
 - **Unique host names.** IPMaze needs host names to be unique. When two devices share a name, the sync adds the last 4 hex digits of the MAC.
 - **Names.** Clients with no name in UniFi are named `wifi-xxxxxx` or `wired-xxxxxx`, from the end of their MAC.
 

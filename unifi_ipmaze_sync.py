@@ -6,8 +6,9 @@ classic self-hosted Network application. Writes to IPMaze:
 
   site        one site (default "Home") with the WAN address as its public IP
   networks    every enabled LAN/VLAN with a subnet: gateway, VLAN id, DHCP pool and DNS
-  hosts       DHCP reservations (fixed IPs), wired + WiFi DHCP clients seen in the last N days,
-              and the hand-listed static hosts from the config file
+  hosts       DHCP reservations (fixed IPs), wired + WiFi clients seen in the last N days,
+              and the hand-listed static hosts from the config file, each interface marked static,
+              DHCP reserved or DHCP dynamic (needs IPMaze 3.15.0+)
   appliances  gateways, switches and APs with their ports, the cables between them, and which host's
               interface sits on which switch port; the gateway's WAN port gets its Internet line
 
@@ -207,7 +208,10 @@ def collect(u, cfg, foreign):
             continue
         gw = n["ip_subnet"].split("/")[0]
         dhcp = bool(n.get("dhcpd_enabled"))
+        # who hands out addresses: the gateway ("server"), a server it relays to ("relay"), or nobody UniFi knows of
+        served_by = "server" if dhcp else "relay" if n.get("dhcp_relay_enabled") else None
         networks["unifi:" + n["_id"]] = dict(
+            served_by=served_by,
             subnet=str(ipaddress.ip_network(n["ip_subnet"], strict=False)), gateway=gw,
             vlan=n.get("vlan") if n.get("vlan_enabled") else None,
             dhcp_start=n.get("dhcpd_start") if dhcp else None, dhcp_end=n.get("dhcpd_stop") if dhcp else None,
@@ -226,6 +230,19 @@ def collect(u, cfg, foreign):
         except ValueError:
             return None
         return next((k for k, n in networks.items() if a in ipaddress.ip_network(n["subnet"])), None)
+
+    def addressing_for(source, ip, net):
+        """IPMaze addressing for `ip`: source is "static" (config), "fixed" (UniFi fixed IP) or "lease" (seen on a client)."""
+        n = networks[net]
+        if source == "static" or not n["served_by"]:
+            return "static"
+        if source == "fixed":   # UniFi's own DHCP server is the only one its fixed IPs apply to
+            return "reserved" if n["served_by"] == "server" else "static"
+        if n["served_by"] == "server" and n["dhcp_start"] and n["dhcp_end"]:
+            first, last = (ipaddress.ip_address(n[k]) for k in ("dhcp_start", "dhcp_end"))
+            if not first <= ipaddress.ip_address(ip) <= last:
+                return "static"   # no lease comes from outside the pool: the address is set on the device
+        return "dhcp"
 
     gateways = {n["gateway"] for n in networks.values()}
     online = {mac(c["mac"]): c for c in sta if c.get("mac")}
@@ -249,7 +266,8 @@ def collect(u, cfg, foreign):
 
     hosts, claimed_ips, used_macs = {}, set(), set()
 
-    def add_host(key, hostname, ip, m, labels, description, role, kind="physical", ip_is_current=True):
+    def add_host(key, hostname, ip, m, labels, description, role, kind="physical", ip_is_current=True,
+                 source="static", net_hint=None):
         # same MAC, or same address when the address is certain (fixed, or a lease in use right now)
         mine = foreign["macs"].get(m) or (foreign["ips"].get(ip) if ip_is_current else None)
         if mine:   # a person already keeps this device in IPMaze: theirs wins
@@ -259,11 +277,16 @@ def collect(u, cfg, foreign):
         if ip and not net:   # on a skipped (or unknown) network: leave the device out
             note(f"{hostname}: {ip} is in no synced network; skipped")
             return
-        if ip and (ip in claimed_ips or ip in gateways or ip in foreign["ips"]):
+        addressing = addressing_for(source, ip, net) if ip else "none"
+        if not ip and source == "lease" and net_hint in networks and networks[net_hint]["served_by"]:
+            net, addressing = net_hint, "dhcp"   # UniFi knows the client's network but no address
+        if addressing == "dhcp":
+            ip = None   # IPMaze keeps no address for a dynamic lease, so there is nothing to collide
+        elif ip and (ip in claimed_ips or ip in gateways or ip in foreign["ips"]):
             note(f"{hostname}: {ip} is held by another host (or is a gateway); recorded without an address")
-            ip, net = None, None
+            ip, net, addressing = None, None, "none"
         hosts[key] = dict(hostname=hostname, kind=kind, role=role, labels=set(labels), description=description,
-                          ifaces=[dict(ip=ip, mac=m, addressing="static" if ip else "none", net=net)])
+                          ifaces=[dict(ip=ip, mac=m, addressing=addressing, net=net)])
         if ip:
             claimed_ips.add(ip)
         if m:
@@ -288,11 +311,14 @@ def collect(u, cfg, foreign):
             labels = {"unifi-reservation"}
             if r.get("last_seen") and now - r["last_seen"] > 365 * 86400:
                 labels.add("not-seen-1y")
-            add_host("res:" + m, name, ip, m, labels, "UniFi DHCP reservation",
+            net = net_for(ip)
+            served = net and networks[net]["served_by"] == "server"
+            add_host("res:" + m, name, ip, m, labels,
+                     "UniFi DHCP reservation" if served else "UniFi fixed IP (no UniFi DHCP server on this network)",
                      role_for(name, "server" if m.startswith(virt) else "other"),
-                     "virtual" if m.startswith(virt) else "physical")
+                     "virtual" if m.startswith(virt) else "physical", source="fixed")
 
-    # 3. DHCP clients, wired + WiFi, newest first (the device holding a dynamic IP now gets it)
+    # 3. clients, wired + WiFi, newest first (a static address two of them have had goes to the latest)
     days = cfg["dhcp_client_days"] or 0
     cands = []
     for m in (set(online) | set(known)) if days > 0 else ():
@@ -306,13 +332,27 @@ def collect(u, cfg, foreign):
         kind = "wired" if wired else "wifi"
         name = clean(k.get("name") or c.get("name") or k.get("hostname") or c.get("hostname"),
                      kind + "-" + m.replace(":", "")[-6:])
-        labels = {"dhcp-client", kind}
+        labels = {kind}
         if int(m[:2], 16) & 2:
             labels.add("private-mac")   # randomized (locally administered) MAC
         netname = c.get("network") or k.get("last_connection_network_name") or "?"
-        add_host(f"{kind}:{m}", name, c.get("ip") or k.get("last_ip"), m, labels,
-                 f"{'WiFi' if kind == 'wifi' else 'Wired'} DHCP client on {netname} (dynamic address, as UniFi saw it)",
-                 role_for(name), "virtual" if m.startswith(virt) else "physical", ip_is_current=bool(c.get("ip")))
+        key = f"{kind}:{m}"
+        fixed = m in resv   # only reaches here when include_reservations is off
+        ip = resv[m]["fixed_ip"] if fixed else c.get("ip") or k.get("last_ip")
+        hint = c.get("network_id") or k.get("last_connection_network_id")
+        add_host(key, name, ip, m, labels, "", role_for(name), "virtual" if m.startswith(virt) else "physical",
+                 ip_is_current=bool(c.get("ip")), source="fixed" if fixed else "lease",
+                 net_hint="unifi:" + hint if hint else None)
+        h = hosts.get(key)
+        if not h:
+            continue
+        addressing = h["ifaces"][0]["addressing"]
+        static = addressing == "static" or (addressing == "none" and not fixed and ip
+                                            and addressing_for("lease", ip, net_for(ip)) == "static")
+        h["labels"].add("static" if static else "dhcp-client")
+        how = {"dhcp": f"dynamic lease, last seen at {ip}" if ip else "dynamic lease",
+               "reserved": "DHCP reservation", "static": "static address"}.get(addressing, "no address recorded")
+        h["description"] = f"{'WiFi' if kind == 'wifi' else 'Wired'} client on {netname} ({how})"
 
     # IPMaze host names are unique per workspace (case-insensitive), including hosts this tool doesn't own
     seen = {n.lower() for n in foreign["names"]}
@@ -371,8 +411,17 @@ class Sync:
         self.changes += 1
         print(*a)
 
+    def check_version(self):
+        """Stop before writing anything if IPMaze is too old for `reserved`: interfaces are deleted before they
+        are created again. A build that reports no version is let through."""
+        v = (self.ipm.get("/api/version") or {}).get("version") or ""
+        found = re.match(r"v?(\d+)\.(\d+)", v)
+        if found and tuple(map(int, found.groups())) < (3, 15):
+            raise SystemExit(f"IPMaze {v} is too old: DHCP reservations need 3.15.0 or later")
+
     def run(self, unifi):
         ipm, src = self.ipm, self.src
+        self.check_version()
         q = "?external_source=" + urllib.parse.quote(src)
         have_h = {h["external_id"]: h for h in ipm.get("/api/hosts" + q)}
         have_n = {n["external_id"]: n for n in ipm.get("/api/networks" + q)}
@@ -479,7 +528,7 @@ class Sync:
             got = sorted((i.get("ip"), mac(i.get("mac")), i.get("addressing"), i.get("network_id")) for i in by_host.get(hid, []))
             if hid is None or want != got:
                 if cur:
-                    self.log("interfaces ~", h["hostname"], [w[0] for w in want])
+                    self.log("interfaces ~", h["hostname"], [f"{w[2]} {w[0] or ''}".strip() for w in want])
                 for i in by_host.get(hid, []):
                     ipm.write("DELETE", f"/api/interfaces/{i['id']}")
                 creates.append((h["hostname"], hid, want))
