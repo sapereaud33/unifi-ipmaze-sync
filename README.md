@@ -25,6 +25,21 @@ It is a single Python file using only the standard library (Python 3.9+). It onl
 - **Unique host names.** IPMaze needs host names to be unique. When two devices share a name, the sync adds the last 4 hex digits of the MAC.
 - **Names.** Clients with no name in UniFi are named `wifi-xxxxxx` or `wired-xxxxxx`, from the end of their MAC.
 
+## Network purpose
+
+Each network is described as, for example, `UniFi network 'Cameras' (Security)`. UniFi itself calls almost every LAN `corporate`, so the sync works the purpose out, in this order:
+
+1. Your `network_purposes` entry for the network.
+2. UniFi's own guest (`Guest`) and VPN (`VPN`) network types.
+3. The network's name: `Security`, `DMZ`, `Guest`, `IoT`, `Printer`, `Media`, `Management`, `Server`, `Gaming`, `Corporate` or `Home`. For example `Cameras` is Security, `Smart Home` is IoT, `Home Lab` is Server and `Default` or `LAN` is Home.
+4. The native VLAN, if its name matched nothing, is `Management`.
+5. An isolated network whose name matched nothing is `Security` without internet access, else `IoT`.
+6. Otherwise `Unclassified`.
+
+A `Home`, `Corporate` or `Gaming` name on a network without internet access is not believed: it becomes `Security` if isolated, else `Unclassified`.
+
+The idea follows [Network Optimizer for UniFi](https://github.com/phersys/networkoptimizer). UniFi's firewall zones are not read.
+
 ## Who owns what
 
 The sync tags everything it creates with `external_source` (default `unifi-sync`). Those rows belong to the tool:
@@ -97,6 +112,7 @@ Every key is optional. See `config.example.json` for examples.
 | `include_reservations` | `true` | |
 | `include_appliances` | `true` | |
 | `skip_networks` | `[]` | UniFi network names to leave out (e.g. `"Guest"`), together with the clients on them. |
+| `network_purposes` | `{}` | `{"UniFi network name": "purpose"}`, to set the [purpose](#network-purpose) yourself. Names are matched exactly. |
 | `skip_mac_prefixes` | `[]` | Clients to leave out. For example `"bc:24:11:"` for Proxmox VMs, if something else documents those. |
 | `virtual_mac_prefixes` | Proxmox, QEMU, Docker, VMware, Hyper-V | Clients with these MACs become `virtual` hosts. |
 | `role_by_name` | `{}` | `{"regex": "role"}`, matched case-insensitively against the host name. Roles: `server storage power workstation printer media surveillance smart_home mobile other`. |

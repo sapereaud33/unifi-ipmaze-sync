@@ -6,6 +6,7 @@
   "include_reservations": true,
   "include_appliances": true,
   "skip_networks": ["Guest"],
+  "network_purposes": {"Attic": "IoT"},
   "skip_mac_prefixes": ["bc:24:11:"],
   "role_by_name": {
     "^(nas|truenas|unraid)": "storage",

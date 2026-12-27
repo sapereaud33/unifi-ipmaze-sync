@@ -33,6 +33,7 @@ DEFAULTS = {
     "include_reservations": True,        # hosts for UniFi fixed-IP clients
     "include_appliances": True,          # gateways, switches, APs, ports, cables
     "skip_networks": [],                 # UniFi network names to leave out
+    "network_purposes": {},              # {"UniFi network name": "purpose"} overrides the guess in the description
     "virtual_mac_prefixes": ["bc:24:11:", "52:54:00:", "02:42:", "00:0c:29:", "00:50:56:", "00:15:5d:"],
     "skip_mac_prefixes": [],             # clients to leave out entirely (e.g. VMs another tool syncs)
     "role_by_name": {},                  # {"regex": "role"} on the host name; roles are IPMaze's enum
@@ -48,8 +49,47 @@ MEDIA = {"GE": "RJ45", "FE": "RJ45", "2P5GE": "RJ45", "10GE": "RJ45", "SFP": "SF
 DEVICE_KIND = {"udm": "router", "ugw": "router", "uxg": "router", "ucg": "router", "usw": "switch", "uap": "ap"}
 
 
+# Network purpose from its name; the first match wins, so the specific ones come before Corporate and Home.
+# (?<![a-z]) / (?![a-z]) keep short words from matching inside longer ones ("tv", "lab", "work" in "network").
+PURPOSE_NAMES = [(purpose, re.compile(rx, re.I)) for purpose, rx in (
+    ("Security", r"camera|cctv|surveillance|security|(?<![a-z])(cams?|nvr|protect)(?![a-z])"),
+    ("DMZ", r"(?<![a-z])dmz(?![a-z])"),
+    ("Guest", r"guest|visitor|hotspot"),
+    ("IoT", r"iot|smart[ _-]?(home|device)|automation"),
+    ("Printer", r"print"),
+    ("Media", r"streaming|entertainment|(?<![a-z])(media|tv|av)(?![a-z])"),
+    ("Management", r"management|mgmt|infrastructure|(?<![a-z])(admin|infra)(?![a-z])"),
+    ("Server", r"server|hypervisor|data ?cent(er|re)|(?<![a-z])((home)?lab|vms?|storage)(?![a-z])"),
+    ("Gaming", r"gaming|xbox|playstation|nintendo|(?<![a-z])(games?|consoles?)(?![a-z])"),
+    ("Corporate", r"office|business|(?<![a-z])(work|corp|corporate|staff)(?![a-z])"),
+    ("Home", r"(?<![a-z])(home|main|family|personal|trusted|private|default|lan)(?![a-z])"),
+)]
+
+
 def mac(m):
     return m.lower() if m else None
+
+
+def network_purpose(n, overrides):
+    """What a UniFi network is for. UniFi calls almost every LAN "corporate", so go by its own "guest" / VPN
+    purposes, then the name, then the isolation and internet-access switches (the approach of Network
+    Optimizer for UniFi, without its firewall zones)."""
+    if overrides.get(n.get("name")):
+        return overrides[n["name"]]
+    purpose = n.get("purpose") or ""
+    if purpose == "guest":
+        return "Guest"
+    if "vpn" in purpose:
+        return "VPN"
+    found = next((p for p, rx in PURPOSE_NAMES if rx.search(n.get("name") or "")), None)
+    if not found and (not n.get("vlan_enabled") or n.get("vlan") == 1):
+        found = "Management"   # the native VLAN, under a name that says nothing else
+    isolated, offline = n.get("network_isolation_enabled") is True, n.get("internet_access_enabled") is False
+    if found in ("Home", "Corporate", "Gaming") and offline:   # people's devices need internet: the name misleads
+        return "Security" if isolated else "Unclassified"
+    if not found and isolated:
+        return "Security" if offline else "IoT"
+    return found or "Unclassified"
 
 
 NOTES, VERBOSE = [], False
@@ -212,7 +252,7 @@ def collect(u, cfg, foreign):
             vlan=n.get("vlan") if n.get("vlan_enabled") else None,
             dhcp_start=n.get("dhcpd_start") if dhcp else None, dhcp_end=n.get("dhcpd_stop") if dhcp else None,
             dhcp_dns=[x for x in (n.get("dhcpd_dns_1"), n.get("dhcpd_dns_2")) if x] or None,
-            description=f"UniFi network '{n.get('name')}' ({n.get('purpose')})")
+            description=f"UniFi network '{n.get('name')}' ({network_purpose(n, cfg['network_purposes'])})")
         if n.get("attr_hidden_id") == "LAN":
             default_gw = gw               # UniFi's built-in Default network: the gateway's LAN address
         elif default_gw is None and n.get("purpose") == "corporate":
