@@ -22,5 +22,6 @@
   },
   "router_ip": null,
   "wan": {"kind": "fiber", "download_mbps": 1000, "upload_mbps": 1000},
+  "include_wifi": true,
   "max_delete_fraction": 0.3
 }

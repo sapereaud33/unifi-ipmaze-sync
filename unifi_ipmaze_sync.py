@@ -6,10 +6,13 @@ classic self-hosted Network application. Writes to IPMaze:
 
   site        one site (default "Home") with the WAN address as its public IP
   networks    every enabled LAN/VLAN with a subnet: gateway, VLAN id, DHCP pool and DNS
-  hosts       DHCP reservations (fixed IPs), wired + WiFi DHCP clients seen in the last N days,
-              and the hand-listed static hosts from the config file
+  hosts       DHCP reservations (fixed IPs), wired + WiFi clients seen in the last N days,
+              and the hand-listed static hosts from the config file, each interface marked static,
+              DHCP reserved or DHCP dynamic (needs IPMaze 3.15.0+)
   appliances  gateways, switches and APs with their ports, the cables between them, and which host's
               interface sits on which switch port; the gateway's WAN port gets its Internet line
+  Wi-Fi       each SSID with its networks and security type (never a password), the APs broadcasting it, and
+              which of the hosts are on it through which AP
 
 Everything it creates carries external_source (default "unifi-sync"): the tool owns those rows, overwrites
 UI edits to them on the next run and deletes them when UniFi no longer has them. Rows without that
@@ -39,6 +42,7 @@ DEFAULTS = {
     "static_hosts": {},                  # {"ip": {"hostname", "role", "description", "kind"}}
     "router_ip": None,                   # gateway's LAN address; default: gateway of UniFi's default network
     "wan": {},                           # {"kind": "fiber", "download_mbps": 1000, "upload_mbps": 1000, "carrier": "..."}
+    "include_wifi": True,                # SSIDs, the APs broadcasting them, wireless clients
     "max_delete_fraction": 0.3,
 }
 ROLES = {"server", "storage", "power", "workstation", "printer", "media", "surveillance", "smart_home", "mobile", "other"}
@@ -207,7 +211,10 @@ def collect(u, cfg, foreign):
             continue
         gw = n["ip_subnet"].split("/")[0]
         dhcp = bool(n.get("dhcpd_enabled"))
+        # who hands out addresses: the gateway ("server"), a server it relays to ("relay"), or nobody UniFi knows of
+        served_by = "server" if dhcp else "relay" if n.get("dhcp_relay_enabled") else None
         networks["unifi:" + n["_id"]] = dict(
+            served_by=served_by,
             subnet=str(ipaddress.ip_network(n["ip_subnet"], strict=False)), gateway=gw,
             vlan=n.get("vlan") if n.get("vlan_enabled") else None,
             dhcp_start=n.get("dhcpd_start") if dhcp else None, dhcp_end=n.get("dhcpd_stop") if dhcp else None,
@@ -226,6 +233,19 @@ def collect(u, cfg, foreign):
         except ValueError:
             return None
         return next((k for k, n in networks.items() if a in ipaddress.ip_network(n["subnet"])), None)
+
+    def addressing_for(source, ip, net):
+        """IPMaze addressing for `ip`: source is "static" (config), "fixed" (UniFi fixed IP) or "lease" (seen on a client)."""
+        n = networks[net]
+        if source == "static" or not n["served_by"]:
+            return "static"
+        if source == "fixed":   # UniFi's own DHCP server is the only one its fixed IPs apply to
+            return "reserved" if n["served_by"] == "server" else "static"
+        if n["served_by"] == "server" and n["dhcp_start"] and n["dhcp_end"]:
+            first, last = (ipaddress.ip_address(n[k]) for k in ("dhcp_start", "dhcp_end"))
+            if not first <= ipaddress.ip_address(ip) <= last:
+                return "static"   # no lease comes from outside the pool: the address is set on the device
+        return "dhcp"
 
     gateways = {n["gateway"] for n in networks.values()}
     online = {mac(c["mac"]): c for c in sta if c.get("mac")}
@@ -249,7 +269,8 @@ def collect(u, cfg, foreign):
 
     hosts, claimed_ips, used_macs = {}, set(), set()
 
-    def add_host(key, hostname, ip, m, labels, description, role, kind="physical", ip_is_current=True):
+    def add_host(key, hostname, ip, m, labels, description, role, kind="physical", ip_is_current=True,
+                 source="static", net_hint=None):
         # same MAC, or same address when the address is certain (fixed, or a lease in use right now)
         mine = foreign["macs"].get(m) or (foreign["ips"].get(ip) if ip_is_current else None)
         if mine:   # a person already keeps this device in IPMaze: theirs wins
@@ -259,11 +280,16 @@ def collect(u, cfg, foreign):
         if ip and not net:   # on a skipped (or unknown) network: leave the device out
             note(f"{hostname}: {ip} is in no synced network; skipped")
             return
-        if ip and (ip in claimed_ips or ip in gateways or ip in foreign["ips"]):
+        addressing = addressing_for(source, ip, net) if ip else "none"
+        if not ip and source == "lease" and net_hint in networks and networks[net_hint]["served_by"]:
+            net, addressing = net_hint, "dhcp"   # UniFi knows the client's network but no address
+        if addressing == "dhcp":
+            ip = None   # IPMaze keeps no address for a dynamic lease, so there is nothing to collide
+        elif ip and (ip in claimed_ips or ip in gateways or ip in foreign["ips"]):
             note(f"{hostname}: {ip} is held by another host (or is a gateway); recorded without an address")
-            ip, net = None, None
+            ip, net, addressing = None, None, "none"
         hosts[key] = dict(hostname=hostname, kind=kind, role=role, labels=set(labels), description=description,
-                          ifaces=[dict(ip=ip, mac=m, addressing="static" if ip else "none", net=net)])
+                          ifaces=[dict(ip=ip, mac=m, addressing=addressing, net=net)])
         if ip:
             claimed_ips.add(ip)
         if m:
@@ -288,11 +314,14 @@ def collect(u, cfg, foreign):
             labels = {"unifi-reservation"}
             if r.get("last_seen") and now - r["last_seen"] > 365 * 86400:
                 labels.add("not-seen-1y")
-            add_host("res:" + m, name, ip, m, labels, "UniFi DHCP reservation",
+            net = net_for(ip)
+            served = net and networks[net]["served_by"] == "server"
+            add_host("res:" + m, name, ip, m, labels,
+                     "UniFi DHCP reservation" if served else "UniFi fixed IP (no UniFi DHCP server on this network)",
                      role_for(name, "server" if m.startswith(virt) else "other"),
-                     "virtual" if m.startswith(virt) else "physical")
+                     "virtual" if m.startswith(virt) else "physical", source="fixed")
 
-    # 3. DHCP clients, wired + WiFi, newest first (the device holding a dynamic IP now gets it)
+    # 3. clients, wired + WiFi, newest first (a static address two of them have had goes to the latest)
     days = cfg["dhcp_client_days"] or 0
     cands = []
     for m in (set(online) | set(known)) if days > 0 else ():
@@ -306,13 +335,27 @@ def collect(u, cfg, foreign):
         kind = "wired" if wired else "wifi"
         name = clean(k.get("name") or c.get("name") or k.get("hostname") or c.get("hostname"),
                      kind + "-" + m.replace(":", "")[-6:])
-        labels = {"dhcp-client", kind}
+        labels = {kind}
         if int(m[:2], 16) & 2:
             labels.add("private-mac")   # randomized (locally administered) MAC
         netname = c.get("network") or k.get("last_connection_network_name") or "?"
-        add_host(f"{kind}:{m}", name, c.get("ip") or k.get("last_ip"), m, labels,
-                 f"{'WiFi' if kind == 'wifi' else 'Wired'} DHCP client on {netname} (dynamic address, as UniFi saw it)",
-                 role_for(name), "virtual" if m.startswith(virt) else "physical", ip_is_current=bool(c.get("ip")))
+        key = f"{kind}:{m}"
+        fixed = m in resv   # only reaches here when include_reservations is off
+        ip = resv[m]["fixed_ip"] if fixed else c.get("ip") or k.get("last_ip")
+        hint = c.get("network_id") or k.get("last_connection_network_id")
+        add_host(key, name, ip, m, labels, "", role_for(name), "virtual" if m.startswith(virt) else "physical",
+                 ip_is_current=bool(c.get("ip")), source="fixed" if fixed else "lease",
+                 net_hint="unifi:" + hint if hint else None)
+        h = hosts.get(key)
+        if not h:
+            continue
+        addressing = h["ifaces"][0]["addressing"]
+        static = addressing == "static" or (addressing == "none" and not fixed and ip
+                                            and addressing_for("lease", ip, net_for(ip)) == "static")
+        h["labels"].add("static" if static else "dhcp-client")
+        how = {"dhcp": f"dynamic lease, last seen at {ip}" if ip else "dynamic lease",
+               "reserved": "DHCP reservation", "static": "static address"}.get(addressing, "no address recorded")
+        h["description"] = f"{'WiFi' if kind == 'wifi' else 'Wired'} client on {netname} ({how})"
 
     # IPMaze host names are unique per workspace (case-insensitive), including hosts this tool doesn't own
     seen = {n.lower() for n in foreign["names"]}
@@ -361,6 +404,48 @@ def collect(u, cfg, foreign):
     return networks, hosts, appliances, port_clients, site
 
 
+def wifi_security(w):
+    """UniFi's security settings as IPMaze's security type; None for an open network."""
+    kind, wpa3 = w.get("security"), w.get("wpa3_support")
+    mixed = wpa3 and w.get("wpa3_transition")
+    if kind == "wpaeap":
+        return "WPA2/WPA3-Enterprise" if mixed else "WPA3-Enterprise" if wpa3 else "WPA2-Enterprise"
+    if kind == "wpapsk":
+        return "WPA2/WPA3" if mixed else "WPA3" if wpa3 else "WPA" if w.get("wpa_mode") == "wpa1" else "WPA2"
+    return "WEP" if kind == "wep" else None
+
+
+def collect_wifi(u, cfg, networks):
+    """The SSIDs by UniFi id, what each AP broadcasts, and where the clients are connected right now.
+    UniFi returns the passphrases with the WLANs: they are never copied out of its answer."""
+    wlans = {}
+    for w in u.get("/rest/wlanconf"):
+        configured = [w.get("networkconf_id")] + [k.get("networkconf_id") for k in w.get("private_preshared_keys") or []]
+        configured = {"unifi:" + n for n in configured if n}
+        nets = sorted(configured & set(networks))
+        if not w.get("name") or (configured and not nets):
+            continue   # only on networks that are left out
+        bands = w.get("wlan_bands") or {"both": ["2g", "5g"]}.get(w.get("wlan_band"), [w.get("wlan_band")])
+        bands = [name for code, name in (("2g", "2.4 Ghz"), ("5g", "5 Ghz"), ("6g", "6 Ghz")) if code in bands]
+        wlans[w["_id"]] = dict(ssid=w["name"], nets=nets, band=", ".join(bands) or None,
+                               security=wifi_security(w), enabled=w.get("enabled") is not False)
+
+    broadcasts = {}   # AP MAC -> WLAN ids; None = the AP is offline and doesn't say, so keep what IPMaze has
+    for d in u.get("/stat/device") if cfg["include_appliances"] else []:
+        if DEVICE_KIND.get(d.get("type")) != "ap":
+            continue
+        vaps = d.get("vap_table") or []
+        ids = {v.get("id") if v.get("id") in wlans else
+               next((k for k, w in wlans.items() if w["ssid"] == v.get("essid")), None) for v in vaps}
+        broadcasts[mac(d["mac"])] = sorted(ids - {None}) if vaps or d.get("state") == 1 else None
+
+    clients = {}   # MAC -> (SSID, AP MAC) for a wireless client, None for a wired one
+    for c in u.get("/stat/sta"):
+        if c.get("mac"):
+            clients[mac(c["mac"])] = None if c.get("is_wired") else (c.get("essid"), mac(c.get("ap_mac")))
+    return wlans, broadcasts, clients
+
+
 # ---------------------------------------------------------------- apply
 class Sync:
     def __init__(self, ipm, cfg, force):
@@ -371,8 +456,19 @@ class Sync:
         self.changes += 1
         print(*a)
 
+    def check_version(self):
+        """Stop before writing anything if IPMaze is too old for `reserved`: interfaces are deleted before they
+        are created again. A build that reports no version is let through."""
+        v = (self.ipm.get("/api/version") or {}).get("version") or ""
+        found = re.match(r"v?(\d+)\.(\d+)", v)
+        # 3.29.0 takes a pre-shared-key type without its password; before that it is a 422
+        self.psk_alone = not found or tuple(map(int, found.groups())) >= (3, 29)
+        if found and tuple(map(int, found.groups())) < (3, 15):
+            raise SystemExit(f"IPMaze {v} is too old: DHCP reservations need 3.15.0 or later")
+
     def run(self, unifi):
         ipm, src = self.ipm, self.src
+        self.check_version()
         q = "?external_source=" + urllib.parse.quote(src)
         have_h = {h["external_id"]: h for h in ipm.get("/api/hosts" + q)}
         have_n = {n["external_id"]: n for n in ipm.get("/api/networks" + q)}
@@ -387,15 +483,22 @@ class Sync:
                        macs={mac(i["mac"]): name_of[i["host_id"]] for i in theirs if i.get("mac")})
 
         networks, hosts, appliances, port_clients, site = collect(unifi, self.cfg, foreign)
-        print(f"UniFi: {len(networks)} networks, {len(hosts)} hosts, {len(appliances)} appliances")
+        wlans, broadcasts, clients, have_w, taken_ssids = {}, {}, {}, {}, set()
+        if self.cfg["include_wifi"]:
+            wlans, broadcasts, clients = collect_wifi(unifi, self.cfg, networks)
+            have_w, taken_ssids = self.owned_wifis()
+        print(f"UniFi: {len(networks)} networks, {len(hosts)} hosts, {len(appliances)} appliances"
+              + (f", {len(wlans)} Wi-Fi networks" if self.cfg["include_wifi"] else ""))
 
         gone_h = [h for k, h in have_h.items() if k not in hosts]
         gone_n = [n for k, n in have_n.items() if k not in networks]
         gone_a = [a for k, a in have_a.items() if k not in appliances]
-        total = len(have_h) + len(have_n) + len(have_a)
+        gone_w = [w for k, w in have_w.items() if k not in wlans]
+        total = len(have_h) + len(have_n) + len(have_a) + len(have_w)
         frac = self.cfg["max_delete_fraction"]
-        if total and (len(gone_h) + len(gone_n) + len(gone_a)) / total > frac and not self.force:
-            raise SystemExit(f"refusing to delete {len(gone_h)} hosts, {len(gone_n)} networks, {len(gone_a)} appliances "
+        if total and (len(gone_h) + len(gone_n) + len(gone_a) + len(gone_w)) / total > frac and not self.force:
+            raise SystemExit(f"refusing to delete {len(gone_h)} hosts, {len(gone_n)} networks, {len(gone_a)} appliances, "
+                             f"{len(gone_w)} Wi-Fi networks "
                              f"(more than {frac:.0%} of what this tool owns); check UniFi, or run with --force")
 
         site_id = self.site(site)
@@ -405,8 +508,20 @@ class Sync:
             self.log("host -", h["hostname"])
             ipm.write("DELETE", f"/api/hosts/{h['id']}")
         host_id = self.hosts(hosts, have_h, ifaces, label_id, net_id)
+        wifi_id = {}
+        if self.cfg["include_wifi"]:   # before the cables: an interface still on a Wi-Fi can't be cabled
+            wifi_id = self.wifis(wlans, have_w, taken_ssids, net_id)
+            self.disconnect_wifi(wlans, hosts, host_id, clients, wifi_id)
+        app_id = {}
         if self.cfg["include_appliances"]:
-            self.appliances(appliances, have_a, port_clients, site, site_id, net_id, hosts, host_id)
+            app_id = self.appliances(appliances, have_a, port_clients, site, site_id, net_id, hosts, host_id)
+        if self.cfg["include_wifi"]:   # after the cables: a cabled interface can't join a Wi-Fi
+            self.broadcasting(broadcasts, wifi_id, app_id)
+            self.connect_wifi(wlans, hosts, host_id, net_id, clients, wifi_id, app_id, ifaces)
+            for w in gone_w:
+                self.log("wifi -", w["ssid"])
+                ipm.write("DELETE", f"/api/wifis/{w['id']}")
+        if self.cfg["include_appliances"]:
             for a in gone_a:
                 self.log("appliance -", a["name"])
                 ipm.write("DELETE", f"/api/appliances/{a['id']}")
@@ -479,7 +594,7 @@ class Sync:
             got = sorted((i.get("ip"), mac(i.get("mac")), i.get("addressing"), i.get("network_id")) for i in by_host.get(hid, []))
             if hid is None or want != got:
                 if cur:
-                    self.log("interfaces ~", h["hostname"], [w[0] for w in want])
+                    self.log("interfaces ~", h["hostname"], [f"{w[2]} {w[0] or ''}".strip() for w in want])
                 for i in by_host.get(hid, []):
                     ipm.write("DELETE", f"/api/interfaces/{i['id']}")
                 creates.append((h["hostname"], hid, want))
@@ -494,6 +609,128 @@ class Sync:
                     print(f"note: {name}: {ip} refused ({e.body[:120]}); recorded without it")
                     ipm.write("POST", "/api/interfaces", {**body, "ip": None, "addressing": "none", "network_id": None})
         return ids
+
+    def owned_wifis(self):
+        """IPMaze's Wi-Fi rows have no external_source, so ownership is a tag ending the description."""
+        tag = re.compile(r"\[" + re.escape(self.src) + r":([\w-]+)\]$")
+        ours, theirs = {}, set()
+        for w in self.ipm.get("/api/wifis"):
+            w.pop("password", None)   # someone may have typed one in: it is none of this tool's business
+            found = tag.search(w.get("description") or "")
+            if found:
+                ours[found.group(1)] = w
+            else:
+                theirs.add(w["ssid"])
+        return ours, theirs
+
+    def update_unless_in_use(self, path, body, what):
+        """A PUT that IPMaze refuses (409) while an interface someone else made relies on the old value."""
+        try:
+            self.ipm.write("PUT", path, body)
+        except ApiError as e:
+            if e.status != 409:
+                raise
+            print(f"note: {what} left as it is: {e.body[:160]}")
+
+    def wifis(self, wlans, have, taken_ssids, net_id):
+        ids = {}
+        for k, w in wlans.items():
+            cur, security = have.get(k), w["security"]
+            if not cur and w["ssid"] in taken_ssids:
+                note(f"Wi-Fi {w['ssid']}: already in IPMaze (not made by this tool); skipped")
+                continue
+            about = f"UniFi Wi-Fi, {security or 'open'}{'' if w['enabled'] else ', disabled'} [{self.src}:{k}]"
+            body = {"ssid": w["ssid"], "description": about, "band": w["band"],
+                    # a dry run has no id for a network it would create: stand one in, so the run can carry on
+                    "network_ids": sorted(net_id.get(n) or "new:" + n for n in w["nets"])}
+            enterprise = (security or "").endswith("Enterprise")
+            if enterprise:
+                body.update(security=security, password=None)
+            elif self.psk_alone:
+                # the password is never copied: leaving it out keeps one that someone added in IPMaze.
+                # An open network has none.
+                body.update(security=security) if security else body.update(security=None, password=None)
+            elif cur and (cur.get("security") or "").endswith("Enterprise"):
+                body.update(security=None)   # older IPMaze: WPA / WEP stays in the description only
+            if not cur:
+                self.log("wifi +", w["ssid"])
+                r = self.ipm.write("POST", "/api/wifis", body)
+                ids[k] = r["id"] if r else "new:" + k
+                continue
+            ids[k] = cur["id"]
+            if any(not same(cur.get(f), body[f]) for f in ("ssid", "description", "band", "security") if f in body) \
+                    or sorted(cur.get("network_ids") or []) != body["network_ids"]:
+                self.log("wifi ~", w["ssid"])
+                self.update_unless_in_use(f"/api/wifis/{cur['id']}", body, f"Wi-Fi {w['ssid']}")
+        return ids
+
+    def disconnect_wifi(self, wlans, hosts, host_id, clients, wifi_id):
+        """Take interfaces off a synced Wi-Fi once their device is wired, or on another SSID."""
+        kept = {host_id.get(k) for k in hosts}
+        synced = set(wifi_id.values())
+        for i in self.ipm.get("/api/interfaces"):
+            m = mac(i.get("mac"))
+            if i["host_id"] not in kept or i.get("wifi_id") not in synced or m not in clients:
+                continue
+            on = clients[m]
+            if not on or i["wifi_id"] not in {wifi_id[k] for k, w in wlans.items() if w["ssid"] == on[0] and k in wifi_id}:
+                self.log("wireless -", self.host_name(hosts, host_id, i["host_id"]))
+                self.ipm.write("PUT", f"/api/interfaces/{i['id']}", {"wifi_id": None, "wifi_ap_ids": []})
+
+    def host_name(self, hosts, host_id, hid):
+        return next((h["hostname"] for k, h in hosts.items() if host_id.get(k) == hid), "host")
+
+    def broadcasting(self, broadcasts, wifi_id, app_id):
+        synced = set(wifi_id.values())
+        have = {a["id"]: a for a in self.ipm.get("/api/appliances")}
+        for m, keys in broadcasts.items():
+            a = have.get(app_id.get(m))
+            if not a or keys is None:
+                continue
+            now = set(a.get("wifi_ids") or [])
+            want = (now - synced) | {wifi_id[k] for k in keys if k in wifi_id}   # hand-added Wi-Fis stay
+            if want != now:
+                self.log("broadcast ~", a["name"])
+                self.update_unless_in_use(f"/api/appliances/{a['id']}", {"wifi_ids": sorted(want)}, f"AP {a['name']}")
+
+    def connect_wifi(self, wlans, hosts, host_id, net_id, clients, wifi_id, app_id, before):
+        """Put each wireless device's interface on its Wi-Fi and AP. An offline one keeps what it had."""
+        had = {mac(i.get("mac")): i for i in before if i.get("wifi_id")}
+        now = {i["host_id"]: i for i in self.ipm.get("/api/interfaces")}
+        aps = {a["id"]: set(a.get("wifi_ids") or []) for a in self.ipm.get("/api/appliances")}
+        nets_of = {w["id"]: set(w.get("network_ids") or []) for w in self.ipm.get("/api/wifis")}
+        for k, h in sorted(hosts.items()):
+            m, net = h["ifaces"][0]["mac"], h["ifaces"][0]["net"]
+            i = now.get(host_id.get(k)) or {}
+            nid = i.get("network_id") or (net_id.get(net) or "new:" + net if net else None)
+            if h["kind"] == "virtual" or not m or not nid:
+                continue
+            if m in clients:
+                if not clients[m]:
+                    continue   # wired
+                wid = next((wifi_id[x] for x, w in wlans.items() if w["ssid"] == clients[m][0]
+                            and net in w["nets"] and x in wifi_id), None)
+                if not wid:
+                    note(f"{h['hostname']}: SSID {clients[m][0]} is not set up for its network; not linked to it")
+                    continue
+                ap = app_id.get(clients[m][1])
+                ap_ids = [ap] if ap and (wid in aps.get(ap, ()) or self.ipm.dry) else []
+            else:
+                old = had.get(m)
+                if not old or nid not in nets_of.get(old["wifi_id"], ()):
+                    continue
+                wid = old["wifi_id"]
+                ap_ids = [a for a in old.get("wifi_ap_ids") or [] if wid in aps.get(a, ())]
+            if i.get("wifi_id") == wid and sorted(i.get("wifi_ap_ids") or []) == ap_ids:
+                continue
+            self.log("wireless +" if not i.get("wifi_id") else "wireless ~", h["hostname"])
+            if i.get("id"):
+                try:
+                    self.ipm.write("PUT", f"/api/interfaces/{i['id']}", {"wifi_id": wid, "wifi_ap_ids": ap_ids})
+                except ApiError as e:
+                    if e.status != 409:
+                        raise
+                    print(f"note: {h['hostname']}: not linked to the Wi-Fi: {e.body[:160]}")
 
     def appliances(self, apps, have, port_clients, site, site_id, net_id, hosts, host_id):
         ipm, app_id, port_id, port_app = self.ipm, {}, {}, {}
@@ -583,6 +820,7 @@ class Sync:
                      next((h["hostname"] for k, h in hosts.items() for i in ifaces if i["id"] == peer and host_id.get(k) == i["host_id"]), "host"))
             ipm.write("POST", f"/api/appliances/{port_app[pid]}/ports/{pid}/link",
                       {"peer_port_id": peer} if is_port else {"peer_interface_id": peer})
+        return app_id
 
 
 def link_key(a, b, is_port):
